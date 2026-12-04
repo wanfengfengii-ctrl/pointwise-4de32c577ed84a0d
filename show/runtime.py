@@ -7,17 +7,19 @@ from urllib.parse import parse_qs, urlsplit
 
 from art.http import handle_proof_create, handle_proof_read
 from art.proofs import ProofStore
-from exhibit import SIDES, BusinessError, decode, encode
+from exhibit import SIDES, BusinessError, decode, encode, identifier
 from review.http import handle_read, handle_receive
 from review.inbox import ActualInbox
 from screen.http import (accept_local_claim, accept_public_pulse, handle_local_actual,
-                         handle_opening_install, handle_stage)
+                         handle_opening_install, handle_stage, handle_takeover_install)
 from screen.pages import ScreenPages
 from session.http import handle_later_arrangement, handle_program_read, handle_session_open
 from session.program import ProgramStore
 from show.commitment import ShowLedger
 from show.http import (handle_preparation, handle_pulse, handle_pulse_lookup,
-                       handle_select, handle_selection_lookup)
+                       handle_replacement, handle_replacement_lookup, handle_select,
+                       handle_selection_lookup)
+from show.replacement import ReplacementRegistry
 
 
 MAX_BODY = 1024 * 1024
@@ -124,19 +126,20 @@ class LocalService:
 
 
 class Exhibition:
-    def __init__(self, root, screen_ports=None):
+    def __init__(self, root, screen_ports=None, spare_ports=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.services = {}
         self.screen_ports = dict(screen_ports or {})
+        self.spare_ports = dict(spare_ports or {})
 
-    def start(self, role, port=0):
+    def start(self, role, port=0, screen_id=None):
         if role in self.services:
             raise ValueError(f'{role} is already listening')
         if role == 'desk':
             routes = self.desk_routes()
         elif role in SIDES:
-            routes = self.screen_routes(role)
+            routes = self.screen_routes(role, screen_id)
         else:
             raise ValueError(f'Unknown service role {role}')
         service = LocalService(routes, port)
@@ -165,20 +168,47 @@ class Exhibition:
             raise BusinessError(error['code'], error['message'], status)
         return reply
 
+    def send_spare(self, screen, path, body):
+        port = self.spare_ports.get(screen)
+        if port is None:
+            raise BusinessError('spare_not_configured', f'{screen} has no configured address', 409)
+        try:
+            status, reply = request_json(port, 'POST', path, body)
+        except (OSError, http.client.HTTPException) as error:
+            raise BusinessError('spare_unavailable', f'{screen} spare screen did not reply', 503) from error
+        if status != 200:
+            error = reply['error']
+            raise BusinessError(error['code'], error['message'], status)
+        return reply
+
     def desk_routes(self):
         proofs = ProofStore(self.root / 'proofs.sqlite3')
         programs = ProgramStore(self.root / 'programs.sqlite3', proofs)
         ledger = ShowLedger(self.root / 'show.sqlite3')
         inbox = ActualInbox(self.root / 'review.sqlite3')
+        replacements = ReplacementRegistry(self.root / 'replacements.sqlite3')
 
         def install(registration):
             provision_opening(registration, self.send_screen)
 
         def claim(side, body):
+            record = replacements.for_session(body['preparation']['session'])
+            if record is not None and record['side'] == side:
+                return self.send_spare(record['screen'], '/claim', body)
             return self.send_screen(side, '/claim', body)
 
         def deliver(signal):
-            return deliver_public_pulse(signal, self.send_screen)
+            record = replacements.for_session(signal['session'])
+
+            def send(side, path, body):
+                if record is not None and record['side'] == side and body['beat'] >= record['first_beat']:
+                    return self.send_spare(record['screen'], path, body)
+                return self.send_screen(side, path, body)
+
+            return deliver_public_pulse(signal, send)
+
+        def install_spare(screen, payload):
+            return self.send_spare(screen, '/takeover-install', payload)
 
         return {
             ('POST', '/proofs'): lambda body: handle_proof_create(body, proofs),
@@ -187,24 +217,30 @@ class Exhibition:
             ('GET', '/sessions'): lambda query: handle_program_read(query, programs),
             ('POST', '/arrangements'): lambda body: handle_later_arrangement(body, programs),
             ('POST', '/preparations'): lambda body: handle_preparation(body, proofs, programs, ledger),
-            ('POST', '/selections'): lambda body: handle_select(body, proofs, programs, ledger, claim),
+            ('POST', '/selections'): lambda body: handle_select(body, proofs, programs, ledger, claim,
+                                                               replacements),
             ('GET', '/selections'): lambda query: handle_selection_lookup(query, ledger),
-            ('POST', '/pulses'): lambda body: handle_pulse(body, programs, ledger, deliver),
+            ('POST', '/pulses'): lambda body: handle_pulse(body, programs, ledger, deliver, replacements),
             ('GET', '/pulses'): lambda query: handle_pulse_lookup(query, programs, ledger),
-            ('POST', '/actuals'): lambda body: handle_receive(body, programs, proofs, inbox),
+            ('POST', '/actuals'): lambda body: handle_receive(body, programs, proofs, inbox, replacements),
             ('GET', '/reviews'): lambda query: handle_read(query, programs, inbox),
+            ('POST', '/replacements'): lambda body: handle_replacement(body, programs, proofs, ledger,
+                                                                       inbox, replacements,
+                                                                       self.spare_ports, install_spare),
+            ('GET', '/replacements'): lambda query: handle_replacement_lookup(query, replacements),
         }
 
-    def screen_routes(self, side):
+    def screen_routes(self, side, screen_id=None):
         pages = ScreenPages(self.root / f'{side}.sqlite3', side)
         proofs = ProofStore(self.root / 'proofs.sqlite3', initialize=False)
         programs = ProgramStore(self.root / 'programs.sqlite3', proofs, initialize=False)
         return {
             ('POST', '/opening-install'): lambda body: handle_opening_install(body, pages),
+            ('POST', '/takeover-install'): lambda body: handle_takeover_install(body, pages),
             ('POST', '/stage'): lambda body: handle_stage(body, proofs, programs, pages),
             ('POST', '/claim'): lambda body: accept_local_claim(body, pages),
-            ('POST', '/public-pulse'): lambda body: accept_public_pulse(body, pages),
-            ('GET', '/local-actual'): lambda query: handle_local_actual(query, pages),
+            ('POST', '/public-pulse'): lambda body: accept_public_pulse(body, pages, screen_id),
+            ('GET', '/local-actual'): lambda query: handle_local_actual(query, pages, screen_id),
         }
 
 
@@ -215,12 +251,28 @@ def main():
     parser.add_argument('--desk-port', type=int, default=8050)
     parser.add_argument('--left-port', type=int, default=8051)
     parser.add_argument('--right-port', type=int, default=8052)
+    parser.add_argument('--spare', action='append', default=[], metavar='ID:PORT',
+                        help='configure a spare screen address, e.g. --spare left-spare:8053')
+    parser.add_argument('--screen-id', help='identifier reported by this screen instance')
     args = parser.parse_args()
+    spares = {}
+    for entry in args.spare:
+        screen_id, separator, port = entry.partition(':')
+        try:
+            if not separator:
+                raise ValueError('missing separator')
+            identifier(screen_id, 'screen')
+            spares[screen_id] = int(port)
+        except (BusinessError, ValueError):
+            parser.error(f'Invalid --spare entry {entry!r}, expected ID:PORT')
+    if args.screen_id is not None:
+        identifier(args.screen_id, 'screen')
     ports = {'desk': args.desk_port, 'left': args.left_port, 'right': args.right_port}
-    exhibition = Exhibition(args.data, {side: ports[side] for side in SIDES})
+    exhibition = Exhibition(args.data, {side: ports[side] for side in SIDES}, spares)
     try:
         roles = (*SIDES, 'desk') if args.role == 'all' else (args.role,)
-        listening = {role: exhibition.start(role, ports[role]) for role in roles}
+        listening = {role: exhibition.start(role, ports[role], screen_id=args.screen_id)
+                     for role in roles}
         print(encode({'listening': listening}), flush=True)
         Event().wait()
     except KeyboardInterrupt:

@@ -33,6 +33,22 @@ class ScreenPages:
                 ON CONFLICT(session) DO NOTHING
             ''', (session, encode(page.as_dict())))
 
+    def install_takeover(self, takeover):
+        if takeover.page.origin.side != self.side:
+            raise BusinessError('wrong_screen', 'Takeover page belongs to the other screen', 409)
+        if takeover.preparation is not None and takeover.preparation.origin.side != self.side:
+            raise BusinessError('wrong_screen', 'Takeover candidate belongs to the other screen', 409)
+        candidate = takeover.candidate_dict()
+        claim = takeover.claim_dict()
+        with self.db.write() as connection:
+            connection.execute('''
+                INSERT INTO screens(session, current_page, candidate, generation, claim, last_beat)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session) DO NOTHING
+            ''', (takeover.session, encode(takeover.page.as_dict()),
+                  encode(candidate) if candidate is not None else None, takeover.generation,
+                  encode(claim) if claim is not None else None, takeover.last_beat))
+
     @staticmethod
     def state(connection, session):
         row = connection.execute('SELECT * FROM screens WHERE session=?', (session,)).fetchone()

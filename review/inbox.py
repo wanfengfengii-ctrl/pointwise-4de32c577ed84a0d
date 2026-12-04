@@ -10,15 +10,23 @@ class ReportedActual:
     beat: int
     side: str
     origin: PageOrigin
+    screen: str | None = None
 
     def as_dict(self):
-        return {'session': self.session, 'beat': self.beat, 'side': self.side, 'origin': self.origin.as_dict()}
+        result = {'session': self.session, 'beat': self.beat, 'side': self.side,
+                  'origin': self.origin.as_dict()}
+        if self.screen is not None:
+            result['screen'] = self.screen
+        return result
 
     @classmethod
     def from_dict(cls, body):
         session, beat, side, origin = fields(body, 'session', 'beat', 'side', 'origin')
+        screen = body.get('screen')
+        if screen is not None:
+            identifier(screen, 'screen')
         return cls(identifier(session, 'session'), beat_number(beat), screen_side(side),
-                   PageOrigin.from_dict(origin))
+                   PageOrigin.from_dict(origin), screen)
 
 
 class ActualInbox:

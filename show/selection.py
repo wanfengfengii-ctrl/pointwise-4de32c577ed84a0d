@@ -14,7 +14,7 @@ def receive_preparation(body, proofs, programs, ledger):
     return {'status': ledger.record_preparation(reference.as_dict())}
 
 
-def select_scene(body, proofs, programs, ledger, request_claim):
+def select_scene(body, proofs, programs, ledger, request_claim, replacements=None):
     request, session, beat, proof = fields(body, 'request', 'session', 'beat', 'proof')
     identifier(request, 'request')
     require_program_scene(programs, session, beat, proof)
@@ -22,6 +22,10 @@ def select_scene(body, proofs, programs, ledger, request_claim):
     receipt = ledger.record_request(request, session, beat, proof)
     if receipt['status'] != 'pending':
         return receipt
+
+    swap = replacements.for_session(session) if replacements is not None else None
+    if swap is not None and swap['status'] == 'pending_install':
+        return ledger.read_receipt(request)
 
     references = ledger.read_preparations(session, beat, proof)
     if set(references) != set(SIDES):
@@ -41,6 +45,8 @@ def select_scene(body, proofs, programs, ledger, request_claim):
         if reply['claim'] != expected:
             return ledger.read_receipt(request)
         claims[side] = reply['claim']
+    if replacements is not None and replacements.for_session(session) != swap:
+        return ledger.read_receipt(request)
     return ledger.confirm_scene(request, claims)
 
 

@@ -11,6 +11,6 @@
     "python3.11",
     "-B",
     "-m",
-    "tests.workflow"
+    "tests.cold_demo"
   ]
 }

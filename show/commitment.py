@@ -172,3 +172,28 @@ class ShowLedger:
         if row is None:
             raise BusinessError('pulse_not_issued', 'The public beat has not been issued', 404)
         return decode(row['payload'])
+
+    def has_public_pulse(self, session, beat):
+        with self.db.read() as connection:
+            return self._pulse(connection, session, beat) is not None
+
+    def latest_published_beat(self, session):
+        with self.db.read() as connection:
+            row = connection.execute('SELECT MAX(beat) AS beat FROM public_pulses WHERE session=?',
+                                     (session,)).fetchone()
+        return row['beat']
+
+    def read_unissued_decision(self, session, anchor):
+        with self.db.read() as connection:
+            row = connection.execute('''
+                SELECT decision FROM selections WHERE session=? AND status='confirmed' AND beat>?
+                ORDER BY beat LIMIT 1
+            ''', (session, anchor)).fetchone()
+        return decode(row['decision']) if row is not None else None
+
+    def latest_generation(self, session, side):
+        with self.db.read() as connection:
+            row = connection.execute('''
+                SELECT MAX(generation) AS generation FROM preparations WHERE session=? AND side=?
+            ''', (session, side)).fetchone()
+        return row['generation'] or 0

@@ -3,8 +3,8 @@ from review.history import read_beat_review
 from review.reports import receive_actual
 
 
-def handle_receive(body, programs, proofs, inbox):
-    status, result = receive_actual(body, programs, proofs, inbox)
+def handle_receive(body, programs, proofs, inbox, replacements=None):
+    status, result = receive_actual(body, programs, proofs, inbox, replacements)
     return {'status': status, 'review': result.as_dict()}
 
 
